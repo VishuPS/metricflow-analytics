@@ -1,0 +1,73 @@
+# Metrillix API
+
+Companies call the API from their backend. A single bearer key authorizes Compare, Validate, and Extract against the same daily quota. Set `METRILLIX_API_URL` to the service URL and keep `METRILLIX_API_KEY` in the company's server environment. An automation platform can use the same HTTP method, bearer authorization, and multipart fields.
+
+## Compare and validate supplier files
+
+A purchasing system can send two price lists to Compare, show the changes to a buyer, and validate the new file before importing it.
+
+```bash
+curl --fail-with-body --request POST "${METRILLIX_API_URL}/v1/compare" \
+  --header "Authorization: Bearer ${METRILLIX_API_KEY}" \
+  --form 'before=@supplier-old.csv' \
+  --form 'after=@supplier-new.csv' \
+  --form-string 'key=SKU'
+
+curl --fail-with-body --request POST "${METRILLIX_API_URL}/v1/validate" \
+  --header "Authorization: Bearer ${METRILLIX_API_KEY}" \
+  --form 'file=@supplier-new.csv' \
+  --form-string 'rules=[{"column":"SKU","required":true,"unique":true},{"column":"Price","required":true,"type":"decimal","min":0}]'
+```
+
+Compare returns row counts under `summary`, schema changes under `schema`, and cell-level changes under `differences`. Repeat the `key` field for a composite key. Key values are compared exactly and duplicate nonempty keys are rejected.
+
+HTTP 200 from Validate means the checks ran. Check `valid` before importing, and use `issues` to show the rows and columns that need review. A rule can specify `required`, `unique`, `type`, `min`, `max`, `allowed`, `pattern`, and `dateFormat`. Supported types are `any`, `string`, `integer`, `decimal`, `boolean`, `date`, `email`, and `url`. Use `allowExtra=false` to flag columns without a declared rule.
+
+Both operations accept UTF-8 CSV, TSV, JSON, or XLSX in a multipart request up to 15 MiB in total. Spreadsheet files use the first row as headers. With a multisheet workbook, choose a one-based worksheet using `beforeSheet` or `afterSheet` for Compare, or `sheet` for Validate. CSV and TSV values stay as text, including leading zeros. Report row numbers start at 1 for the first data row. Reports that exceed 4 MiB of schema and change events or validation issues return an error so callers can split the input.
+
+## Send a PDF
+
+```bash
+curl --fail-with-body --request POST "${METRILLIX_API_URL}/v1/extract?page=1" \
+  --header "Authorization: Bearer ${METRILLIX_API_KEY}" \
+  --header 'Content-Type: application/pdf' \
+  --data-binary '@supplier-prices.pdf'
+```
+
+By default, the API picks a range from the page and uses its first line for column names. To choose a range explicitly, send both `firstLine` and `lastLine` as one-based, inclusive source line numbers. Use `header=none` for generated column names. The Extract web workspace can show the numbered source lines for the same PDF. The response includes the selected page, source line range, column names, an array of rows, and review warnings. Read rows by column position and route ambiguous results for review before importing.
+
+The pilot accepts up to 15 MiB per file, 100 pages per document, 500 source lines per page, and 30 columns per table. Scanned pages without selectable text and password-protected documents return a descriptive error. See the [OpenAPI contract](openapi.yaml) for schemas and error responses.
+
+## Run a pilot instance
+
+Run these commands from `crypto-frontend` with Node.js 24 or later and the project's pnpm dependencies installed.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm extract:api:build
+pnpm extract:api:key acme 100
+```
+
+The key command generates one random bearer key and a client configuration record. Give the bearer key to the pilot customer's server operator privately. Set `EXTRACT_API_CLIENTS` to a JSON array containing the returned `client` records. The service needs the hashes in those records. Keep the same client ID when rotating a key so its existing usage count carries over.
+
+| Environment variable       | Purpose                                                                                        |
+| -------------------------- | ---------------------------------------------------------------------------------------------- |
+| `EXTRACT_API_CLIENTS`      | Required JSON array of client records with `id`, `keyHash`, and `dailyLimit`                   |
+| `EXTRACT_API_USAGE_DB`     | SQLite file path on a writable persistent volume when using SQLite                             |
+| `METRILLIX_D1_ACCOUNT_ID`  | Cloudflare account ID when using D1                                                            |
+| `METRILLIX_D1_DATABASE_ID` | Dedicated Cloudflare D1 database ID                                                            |
+| `METRILLIX_D1_TOKEN`       | API token with D1 Write for the account containing the quotas database                         |
+| `HOST`                     | Defaults to `127.0.0.1`. Set `0.0.0.0` behind a hosting platform's HTTPS ingress when required |
+| `PORT`                     | Defaults to `8789`. Accepts the port assigned by the hosting platform                          |
+
+Start with `pnpm extract:api`. The health check is `GET /healthz`. Use `http://127.0.0.1:8789` as the base URL for local testing. Choose SQLite or D1 for usage storage. At most two requests can hold processing slots at a time per instance. Clients can read `X-RateLimit-Remaining` and check `Retry-After` on a busy or quota response.
+
+Daily quotas reset at midnight UTC. A request uses one unit when it passes authentication and the initial request checks and receives a processing slot, including files that fail during processing. Usage storage contains client IDs, UTC days, and counts. The application processes files and results in memory and keeps them out of its logs and database. Configure HTTPS and disable request and response body logging at the hosting layer before accepting customer uploads.
+
+### Free-tier hosting
+
+For a free hosted pilot, run the web service on a Free plan and choose D1 for counters. The API initializes its quota table on startup. Keep the token in the hosting provider's secret environment, scope it to the designated Cloudflare account with D1 Write, and use an account dedicated to quotas if the token must be isolated from unrelated D1 databases. The API sends only usage parameters to D1. If D1 is unavailable, the API returns a retryable 503.
+
+On Render, set the service root to `crypto-frontend`, use Node.js 24, and use `pnpm install --frozen-lockfile && pnpm extract:api:build` as the build command. Set `pnpm extract:api` as the start command, `/healthz` as the health check, and `HOST=0.0.0.0`. Render Free services can sleep and are subject to workspace bandwidth and build allowances. Check workspace billing settings before enabling public traffic. [Render Free limits](https://render.com/docs/free) · [Cloudflare D1 allowances](https://developers.cloudflare.com/d1/platform/pricing/) · [D1 query API](https://developers.cloudflare.com/api/d1/methods/query/)
+
+Run `pnpm extract:api:test` to verify the three operations, authentication, and shared quota persistence.

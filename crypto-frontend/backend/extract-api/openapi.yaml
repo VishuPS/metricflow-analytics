@@ -1,0 +1,346 @@
+openapi: 3.0.3
+info:
+  title: Metrillix API
+  version: 1.0.0
+  description: Extract PDF tables, compare spreadsheets, and validate datasets.
+servers:
+  - url: http://127.0.0.1:8789
+paths:
+  /healthz:
+    get:
+      operationId: checkHealth
+      responses:
+        "200":
+          description: The process is responding.
+  /v1/compare:
+    post:
+      operationId: compareDatasets
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        description: Upload files and form fields. The total request limit is 15 MiB.
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [before, after, key]
+              properties:
+                before: { type: string, format: binary }
+                after: { type: string, format: binary }
+                key:
+                  description: Repeat for a composite key. Column names must be the same in both datasets.
+                  type: array
+                  minItems: 1
+                  maxItems: 8
+                  items: { type: string }
+                beforeSheet:
+                  {
+                    type: integer,
+                    minimum: 1,
+                    description: One-based worksheet number.,
+                  }
+                afterSheet:
+                  {
+                    type: integer,
+                    minimum: 1,
+                    description: One-based worksheet number.,
+                  }
+            encoding:
+              key: { style: form, explode: true }
+      responses:
+        "200":
+          description: Row counts, schema events, and full cell-level differences within the report limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Comparison" }
+        "401": { $ref: "#/components/responses/ApiError" }
+        "429": { $ref: "#/components/responses/QuotaExceeded" }
+        default: { $ref: "#/components/responses/ApiError" }
+  /v1/validate:
+    post:
+      operationId: validateDataset
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        description: Upload a file and rules. The total request limit is 15 MiB.
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, rules]
+              properties:
+                file: { type: string, format: binary }
+                rules:
+                  type: string
+                  description: JSON array of column-rule objects, serialized as a form field.
+                  example: '[{"column":"SKU","required":true,"unique":true},{"column":"Price","type":"decimal","min":0}]'
+                sheet:
+                  {
+                    type: integer,
+                    minimum: 1,
+                    description: One-based worksheet number.,
+                  }
+                allowExtra: { type: boolean, default: true }
+      responses:
+        "200":
+          description: Validation completed. Inspect valid and issues before importing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Validation" }
+        "401": { $ref: "#/components/responses/ApiError" }
+        "429": { $ref: "#/components/responses/QuotaExceeded" }
+        default: { $ref: "#/components/responses/ApiError" }
+  /v1/extract:
+    post:
+      operationId: extractPdfTable
+      security:
+        - apiKey: []
+      parameters:
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1, maximum: 100, default: 1 }
+        - in: query
+          name: firstLine
+          description: First source line to include. Supply lastLine with it.
+          schema: { type: integer, minimum: 1, maximum: 500 }
+        - in: query
+          name: lastLine
+          description: Last source line to include. Supply firstLine with it.
+          schema: { type: integer, minimum: 1, maximum: 500 }
+        - in: query
+          name: header
+          schema: { type: string, enum: [first, none], default: first }
+      requestBody:
+        required: true
+        description: Raw PDF bytes. The maximum upload size is 15 MiB.
+        content:
+          application/pdf:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Inferred table with text values and warnings.
+          headers:
+            X-RateLimit-Limit:
+              schema: { type: integer }
+            X-RateLimit-Remaining:
+              schema: { type: integer }
+            X-RateLimit-Reset:
+              description: Unix timestamp in seconds for the next UTC day.
+              schema: { type: integer, format: int64 }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Extraction"
+        "400":
+          description: Invalid query options.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "401":
+          description: Missing or invalid bearer key.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "413":
+          description: PDF exceeds the upload limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "415":
+          description: The body must contain raw PDF bytes.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "422":
+          description: PDF or page cannot be extracted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429":
+          description: Daily quota exhausted.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "503":
+          description: Extraction slots are busy.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "504":
+          description: Extraction exceeded its processing deadline.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        default:
+          description: Request failed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+components:
+  responses:
+    ApiError:
+      description: The request failed. The error code explains the reason.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    QuotaExceeded:
+      description: The company's shared daily quota is exhausted.
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+  schemas:
+    Comparison:
+      type: object
+      required: [requestId, summary, schema, differences, warnings]
+      properties:
+        requestId: { type: string, format: uuid }
+        summary:
+          type: object
+          required:
+            [
+              added,
+              removed,
+              modified,
+              unchanged,
+              changedCells,
+              beforeRows,
+              afterRows,
+            ]
+          properties:
+            added: { type: integer }
+            removed: { type: integer }
+            modified: { type: integer }
+            unchanged: { type: integer }
+            changedCells: { type: integer }
+            beforeRows: { type: integer }
+            afterRows: { type: integer }
+        schema:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [added, removed, renamed, types] }
+              before: { type: string }
+              after: { type: string }
+              beforeTypes: { type: array, items: { type: string } }
+              afterTypes: { type: array, items: { type: string } }
+        differences:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [added, removed, modified] }
+              beforeRow: { type: integer, nullable: true }
+              afterRow: { type: integer, nullable: true }
+              beforeColumn: { type: string }
+              afterColumn: { type: string }
+              beforeType: { type: string }
+              afterType: { type: string }
+              beforeValue:
+                { description: Original cell value. Omitted when missing. }
+              afterValue:
+                { description: Updated cell value. Omitted when missing. }
+        warnings: { type: array, items: { type: string } }
+    Validation:
+      type: object
+      required: [requestId, valid, summary, issues, warnings]
+      properties:
+        requestId: { type: string, format: uuid }
+        valid:
+          {
+            type: boolean,
+            description: True when there are no validation errors.,
+          }
+        summary:
+          type: object
+          required:
+            [totalRows, validRows, invalidRows, errors, warnings, issueCount]
+          properties:
+            totalRows: { type: integer }
+            validRows: { type: integer }
+            invalidRows: { type: integer }
+            errors: { type: integer }
+            warnings: { type: integer }
+            issueCount: { type: integer }
+        issues:
+          type: array
+          items:
+            type: object
+            properties:
+              row:
+                {
+                  type: integer,
+                  nullable: true,
+                  description: One-based data row. Null for a structural issue.,
+                }
+              column: { type: string }
+              category: { type: string }
+              severity: { type: string, enum: [error, warning] }
+              message: { type: string }
+              value: { description: Input cell value when present. }
+        warnings: { type: array, items: { type: string } }
+    Notice:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+    ErrorResponse:
+      type: object
+      required: [requestId, error]
+      properties:
+        requestId: { type: string, format: uuid }
+        error: { $ref: "#/components/schemas/Notice" }
+    Extraction:
+      type: object
+      required:
+        [
+          requestId,
+          page,
+          pageCount,
+          sourceLineCount,
+          sourceLineRange,
+          table,
+          warnings,
+        ]
+      properties:
+        requestId: { type: string, format: uuid }
+        page: { type: integer }
+        pageCount: { type: integer }
+        sourceLineCount: { type: integer }
+        sourceLineRange:
+          type: object
+          required: [first, last]
+          properties:
+            first: { type: integer }
+            last: { type: integer }
+        table:
+          type: object
+          required: [columns, rows]
+          properties:
+            columns:
+              type: array
+              items: { type: string }
+            rows:
+              type: array
+              items:
+                type: array
+                items: { type: string }
+        warnings:
+          type: array
+          items: { $ref: "#/components/schemas/Notice" }
