@@ -7,6 +7,47 @@ servers:
   - url: https://metrillix-api.onrender.com
   - url: http://127.0.0.1:8789
 paths:
+  /v1/billing/plan:
+    get:
+      operationId: getBillingPlan
+      security:
+        - apiKey: []
+      responses:
+        "200":
+          description: The current plan and shared monthly allowance. Administrator quota fields are null.
+        default: { $ref: "#/components/responses/ApiError" }
+  /v1/billing/checkout:
+    post:
+      operationId: startApiCheckout
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [plan]
+              properties:
+                plan: { type: string, enum: [starter, professional, business] }
+      responses:
+        "200":
+          description: A Stripe-hosted Checkout URL for the selected API plan.
+        "409":
+          description: An existing subscription or a checkout for a different plan needs attention.
+        "503":
+          description: Stripe checkout is unavailable or has not been configured.
+        default: { $ref: "#/components/responses/ApiError" }
+  /v1/billing/portal:
+    post:
+      operationId: openApiBillingPortal
+      security:
+        - apiKey: []
+      responses:
+        "200":
+          description: A Stripe-hosted customer portal URL.
+        default: { $ref: "#/components/responses/ApiError" }
   /healthz:
     get:
       operationId: checkHealth

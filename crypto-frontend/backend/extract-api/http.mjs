@@ -69,6 +69,11 @@ const actions = new Map([
   ["/v1/convert", "convert"],
   ["/v1/clean", "clean"],
 ]);
+const billingRoutes = new Map([
+  ["/v1/billing/plan", "GET"],
+  ["/v1/billing/checkout", "POST"],
+  ["/v1/billing/portal", "POST"],
+]);
 
 function tooLarge(action) {
   return new ApiError(
@@ -78,12 +83,19 @@ function tooLarge(action) {
   );
 }
 
-async function readUpload(request, action) {
+async function readUpload(request, action, limit = MAX_BYTES) {
   const chunks = [];
   let bytes = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     bytes += chunk.length;
-    if (bytes > MAX_BYTES) throw tooLarge(action);
+    if (bytes > limit)
+      throw action === "billing"
+        ? new ApiError(
+            413,
+            "BILLING_BODY_TOO_LARGE",
+            "The billing request limit is 2 KiB.",
+          )
+        : tooLarge(action);
     chunks.push(chunk);
   }
   const data = new Uint8Array(bytes);
@@ -194,15 +206,22 @@ export function createExtractServer({ clients, usage }) {
         );
         if (pathname === "/healthz" && request.method === "GET")
           return reply(200, { status: "ok" });
+        if (pathname === "/v1/billing/return" && request.method === "GET")
+          return reply(200, {
+            message:
+              "Return to your application and check GET /v1/billing/plan for your current API subscription.",
+          });
         const action = actions.get(pathname);
-        if (!action)
+        const billingMethod = billingRoutes.get(pathname);
+        if (!action && !billingMethod)
           throw new ApiError(404, "NOT_FOUND", "Endpoint not found.");
-        if (request.method !== "POST") {
-          response.setHeader("Allow", "POST");
+        const method = billingMethod ?? "POST";
+        if (request.method !== method) {
+          response.setHeader("Allow", method);
           throw new ApiError(
             405,
             "METHOD_NOT_ALLOWED",
-            "Use POST to run this operation.",
+            `Use ${method} for this endpoint.`,
           );
         }
 
@@ -214,6 +233,101 @@ export function createExtractServer({ clients, usage }) {
             "INVALID_API_KEY",
             "Supply a valid Metrillix API key.",
           );
+        }
+        if (billingMethod) {
+          if (!usage.billing)
+            throw new ApiError(
+              503,
+              "API_BILLING_UNCONFIGURED",
+              "API subscriptions are unavailable.",
+            );
+          if (searchParams.size)
+            throw new ApiError(
+              400,
+              "INVALID_OPTIONS",
+              "Billing endpoints use a JSON body.",
+            );
+          let data;
+          if (pathname === "/v1/billing/checkout") {
+            if (
+              request.headers["content-type"]
+                ?.split(";")[0]
+                .trim()
+                .toLowerCase() !== "application/json"
+            )
+              throw new ApiError(
+                415,
+                "UNSUPPORTED_MEDIA_TYPE",
+                "Send the plan as application/json.",
+              );
+            const raw = await readUpload(request, "billing", 2048);
+            try {
+              data = JSON.parse(new TextDecoder().decode(raw));
+            } catch {
+              throw new ApiError(
+                400,
+                "INVALID_API_PLAN",
+                "Send a JSON object with a plan field.",
+              );
+            }
+            if (
+              !data ||
+              typeof data !== "object" ||
+              Object.keys(data).length !== 1 ||
+              typeof data.plan !== "string"
+            )
+              throw new ApiError(
+                400,
+                "INVALID_API_PLAN",
+                "Send a JSON object with a plan field.",
+              );
+          }
+          if (active >= MAX_ACTIVE) {
+            response.setHeader("Retry-After", "3");
+            throw new ApiError(
+              503,
+              "BUSY",
+              "All processing slots are busy. Try again shortly.",
+            );
+          }
+          active++;
+          admitted = true;
+          let result;
+          try {
+            result = await usage.billing(
+              pathname.slice(3),
+              request.headers.authorization,
+              controller.signal,
+              method,
+              data,
+            );
+          } catch {
+            throw new ApiError(
+              503,
+              "API_BILLING_UNAVAILABLE",
+              "API billing could not be reached.",
+            );
+          }
+          if (result.status !== 200) {
+            const code =
+              typeof result.body.error === "string"
+                ? result.body.error
+                : "API_BILLING_UNAVAILABLE";
+            const message =
+              {
+                INVALID_API_PLAN: "Choose starter, professional, or business.",
+                MANAGE_EXISTING_SUBSCRIPTION:
+                  "Use the billing portal to manage the existing subscription.",
+                CHECKOUT_ALREADY_OPEN:
+                  "A checkout for a different plan is still open.",
+                NO_API_BILLING_ACCOUNT:
+                  "Start Checkout before requesting a billing portal link.",
+                ADMINISTRATOR_BILLING_NOT_APPLICABLE:
+                  "Administrator access does not require a subscription.",
+              }[code] ?? "API billing is unavailable for this request.";
+            throw new ApiError(result.status, code, message);
+          }
+          return reply(200, result.body);
         }
         const contentType = request.headers["content-type"] ?? "";
         const mediaType = contentType.split(";")[0].trim().toLowerCase();
@@ -266,9 +380,15 @@ export function createExtractServer({ clients, usage }) {
             "Usage could not be checked. Try again shortly.",
           );
         }
-        response.setHeader("X-RateLimit-Limit", client.dailyLimit);
-        response.setHeader("X-RateLimit-Remaining", quota.remaining);
-        response.setHeader("X-RateLimit-Reset", quota.resetAt / 1000);
+        if (quota.plan) response.setHeader("X-Metrillix-Plan", quota.plan);
+        if (quota.limit !== null) {
+          response.setHeader(
+            "X-RateLimit-Limit",
+            quota.limit ?? client.dailyLimit,
+          );
+          response.setHeader("X-RateLimit-Remaining", quota.remaining);
+          response.setHeader("X-RateLimit-Reset", quota.resetAt / 1000);
+        }
         if (!quota.allowed) {
           response.setHeader(
             "Retry-After",
@@ -276,8 +396,12 @@ export function createExtractServer({ clients, usage }) {
           );
           throw new ApiError(
             429,
-            "DAILY_LIMIT_REACHED",
-            "The daily quota resets at midnight UTC.",
+            quota.period === "month"
+              ? "MONTHLY_LIMIT_REACHED"
+              : "DAILY_LIMIT_REACHED",
+            quota.period === "month"
+              ? "The monthly quota resets at the start of the next UTC month."
+              : "The daily quota resets at midnight UTC.",
           );
         }
 

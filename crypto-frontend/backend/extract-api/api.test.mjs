@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createHmac } from "node:crypto";
 import { mkdtemp, rmdir, unlink } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -10,9 +11,191 @@ import { supplierPdf } from "../../tests/fixtures/supplier-pdf.ts";
 import { hashApiKey, openUsage, readClients } from "./access.mjs";
 import { createExtractServer } from "./http.mjs";
 import { openD1Usage } from "./d1-usage.mjs";
+import {
+  applyStripeEvent,
+  billingSchema,
+  checkout,
+  planFor,
+  portal,
+} from "./api-billing.mjs";
+import { monthlySchema } from "./plans.mjs";
+import { quotaProof } from "./quota-proxy.mjs";
+import quotaWorker from "./quota-worker.mjs";
 
 const key = "test_client." + "a".repeat(43);
 const authorization = `Bearer ${key}`;
+
+test("Stripe Checkout and signed subscription updates control monthly API access", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(billingSchema + ";" + monthlySchema);
+  const adminKey = "test_admin." + "b".repeat(43);
+  const env = {
+    API_BILLING_ENABLED: "true",
+    API_STRIPE_KEY: "sk_test_mock",
+    API_STRIPE_WEBHOOK_SECRET: "whsec_mock",
+    API_STRIPE_STARTER_PRICE: "price_starter",
+    API_STRIPE_PROFESSIONAL_PRICE: "price_professional",
+    API_STRIPE_BUSINESS_PRICE: "price_business",
+    API_BILLING_RETURN_URL: "https://api.example.test/v1/billing/return",
+    QUOTA_ADMIN_ID: "test_admin",
+    QUOTA_CLIENTS: JSON.stringify(
+      [key, adminKey].map((value) => ({
+        id: value.split(".")[0],
+        keyHash: hashApiKey(quotaProof(value)),
+      })),
+    ),
+    QUOTA_DB: {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            return {
+              first: async () => db.prepare(sql).get(...args),
+              run: async () => db.prepare(sql).run(...args),
+            };
+          },
+        };
+      },
+    },
+  };
+  const headers = (key) => ({ Authorization: `Bearer ${quotaProof(key)}` });
+  const consume = (key) =>
+    quotaWorker.fetch(
+      new Request("https://quota.example.test/v2/consume", {
+        method: "POST",
+        headers: headers(key),
+      }),
+      env,
+    );
+  const before = await consume(key);
+  assert.equal((await before.json()).remaining, 199);
+  const admin = await consume(adminKey);
+  assert.deepEqual(await admin.json(), {
+    plan: "administrator",
+    period: "month",
+    allowed: true,
+    limit: null,
+    remaining: null,
+    resetAt: null,
+  });
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS n FROM metrillix_api_monthly_usage").get().n,
+    1,
+  );
+
+  const metadata = { service: "metrillix_api", client_id: "test_client" };
+  const customer = "cus_mock";
+  const attempts = [];
+  let subscriptions = [];
+  const mockStripe = async (target, options) => {
+    const url = new URL(target);
+    assert.equal(url.origin, "https://api.stripe.com");
+    if (url.pathname === "/v1/prices/price_starter")
+      return Response.json({
+        id: "price_starter",
+        active: true,
+        currency: "eur",
+        unit_amount: 999,
+        recurring: {
+          interval: "month",
+          interval_count: 1,
+          usage_type: "licensed",
+        },
+      });
+    if (url.pathname === "/v1/prices/price_business")
+      return Response.json({
+        id: "price_business",
+        active: true,
+        currency: "eur",
+        unit_amount: 5999,
+        recurring: {
+          interval: "month",
+          interval_count: 1,
+          usage_type: "licensed",
+        },
+      });
+    if (url.pathname === "/v1/customers")
+      return Response.json({ id: customer, livemode: false });
+    if (url.pathname === "/v1/subscriptions") {
+      assert.equal(url.searchParams.get("customer"), customer);
+      return Response.json({ data: subscriptions, has_more: false });
+    }
+    if (url.pathname === "/v1/checkout/sessions") {
+      attempts.push(options.headers["Idempotency-Key"]);
+      assert.equal(options.body.get("mode"), "subscription");
+      assert.equal(options.body.get("line_items[0][price]"), "price_starter");
+      assert.equal(
+        options.body.get("subscription_data[metadata][client_id]"),
+        "test_client",
+      );
+      return Response.json({
+        url: "https://checkout.stripe.com/synthetic",
+        livemode: false,
+      });
+    }
+    if (url.pathname === "/v1/billing_portal/sessions")
+      return Response.json({
+        url: "https://billing.stripe.com/synthetic",
+        livemode: false,
+      });
+    throw Error("Unexpected Stripe route " + url.pathname);
+  };
+  const session = await checkout(env, "test_client", "starter", mockStripe);
+  assert.equal(session.plan, "starter");
+  assert.equal(await planFor(env.QUOTA_DB, "test_client"), "free");
+  await checkout(env, "test_client", "starter", mockStripe);
+  assert.equal(attempts[0], attempts[1]);
+  await assert.rejects(
+    checkout(env, "test_client", "business", mockStripe),
+    /CHECKOUT_ALREADY_OPEN/,
+  );
+
+  const subscription = {
+    id: "sub_mock",
+    customer,
+    metadata,
+    status: "active",
+    items: {
+      has_more: false,
+      data: [{ quantity: 1, price: { id: "price_starter" } }],
+    },
+  };
+  const event = (type) =>
+    Buffer.from(
+      JSON.stringify({ type, livemode: false, data: { object: subscription } }),
+    );
+  const sign = (raw) => {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const mac = createHmac("sha256", env.API_STRIPE_WEBHOOK_SECRET)
+      .update(`${timestamp}.`)
+      .update(raw)
+      .digest("hex");
+    return `t=${timestamp},v1=${mac}`;
+  };
+  const update = event("customer.subscription.updated");
+  await assert.rejects(
+    applyStripeEvent(env, update, "invalid", mockStripe),
+    /INVALID_STRIPE_SIGNATURE/,
+  );
+  subscriptions = [subscription];
+  await applyStripeEvent(env, update, sign(update), mockStripe);
+  const upgraded = await consume(key);
+  assert.equal((await upgraded.json()).remaining, 1998);
+  await assert.rejects(
+    checkout(env, "test_client", "starter", mockStripe),
+    /MANAGE_EXISTING_SUBSCRIPTION/,
+  );
+  assert.match(
+    (await portal(env, "test_client", mockStripe)).url,
+    /^https:\/\/billing\.stripe\.com/,
+  );
+  subscriptions = [{ ...subscription, status: "canceled" }];
+  const canceled = event("customer.subscription.deleted");
+  await applyStripeEvent(env, canceled, sign(canceled), mockStripe);
+  await applyStripeEvent(env, update, sign(update), mockStripe);
+  assert.equal(await planFor(env.QUOTA_DB, "test_client"), "free");
+  assert.equal((await (await consume(key)).json()).remaining, 197);
+});
 
 test("one company key can use all five endpoints against a shared quota", async (t) => {
   const clients = readClients(
