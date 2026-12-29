@@ -1,6 +1,33 @@
 # Metrillix API
 
-Companies call the API from their backend. A single bearer key authorizes Compare, Validate, and Extract against the same daily quota. Set `METRILLIX_API_URL` to the service URL and keep `METRILLIX_API_KEY` in the company's server environment. An automation platform can use the same HTTP method, bearer authorization, and multipart fields.
+Companies call the API from their backend. A single bearer key authorizes Compare, Validate, Extract, Convert, and Clean against the same daily quota. Set `METRILLIX_API_URL` to `https://metrillix-api.onrender.com` and keep `METRILLIX_API_KEY` in the company's server environment. An automation platform can use the same HTTP method, bearer authorization, and multipart fields.
+
+## Convert and clean files
+
+Use Convert when the next system expects another format. The response is the converted file. Choose `csv`, `tsv`, `xlsx`, or `json`.
+
+```bash
+curl --fail-with-body --request POST "${METRILLIX_API_URL}/v1/convert" \
+  --header "Authorization: Bearer ${METRILLIX_API_KEY}" \
+  --form 'file=@supplier.xlsx' \
+  --form-string 'format=csv' \
+  --output supplier.csv
+```
+
+Clean applies the steps in the order you specify and returns JSON with `table` and `summary` fields.
+
+```bash
+curl --fail-with-body --request POST "${METRILLIX_API_URL}/v1/clean" \
+  --header "Authorization: Bearer ${METRILLIX_API_KEY}" \
+  --form 'file=@supplier.csv' \
+  --form-string 'steps=[{"op":"trim","columns":["Name"]},{"op":"remove_empty"},{"op":"dedupe","columns":["SKU"]}]'
+```
+
+- `trim` trims leading and trailing whitespace in the text columns you name.
+- `remove_empty` drops rows with no stored values. Trim selected whitespace-only fields first when needed.
+- `dedupe` keeps the first row for each exact typed key. Omit `columns` to use the whole row. Blank keys can match other blank keys, so review the key columns before running the step.
+
+Both operations accept UTF-8 CSV, TSV, JSON, or XLSX. Supply a one-based `sheet` when an XLSX workbook has several sheets. Request bodies are limited to 15 MiB. Converted files and cleaned table data have a 4 MiB output limit. CSV and TSV outputs protect formula-like cells by prefixing an apostrophe. Extract handles one page of a supplied text-based PDF per request. Images and scans need OCR.
 
 ## Compare and validate supplier files
 

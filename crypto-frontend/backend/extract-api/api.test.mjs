@@ -14,10 +14,10 @@ import { openD1Usage } from "./d1-usage.mjs";
 const key = "test_client." + "a".repeat(43);
 const authorization = `Bearer ${key}`;
 
-test("one company key can compare, validate, and extract against a shared quota", async (t) => {
+test("one company key can use all five endpoints against a shared quota", async (t) => {
   const clients = readClients(
     JSON.stringify([
-      { id: "test_client", keyHash: hashApiKey(key), dailyLimit: 3 },
+      { id: "test_client", keyHash: hashApiKey(key), dailyLimit: 5 },
     ]),
   );
   const database = new DatabaseSync(":memory:");
@@ -72,7 +72,7 @@ test("one company key can compare, validate, and extract against a shared quota"
   const compared = await request("/v1/compare", compareForm);
   const diff = await compared.json();
   assert.equal(compared.status, 200, JSON.stringify(diff));
-  assert.equal(compared.headers.get("X-RateLimit-Remaining"), "2");
+  assert.equal(compared.headers.get("X-RateLimit-Remaining"), "4");
   assert.deepEqual(
     [diff.summary.added, diff.summary.removed, diff.summary.modified],
     [1, 1, 1],
@@ -100,7 +100,7 @@ test("one company key can compare, validate, and extract against a shared quota"
   const validated = await request("/v1/validate", validateForm);
   const report = await validated.json();
   assert.equal(validated.status, 200, JSON.stringify(report));
-  assert.equal(validated.headers.get("X-RateLimit-Remaining"), "1");
+  assert.equal(validated.headers.get("X-RateLimit-Remaining"), "3");
   assert.equal(report.valid, false);
   assert.equal(report.summary.invalidRows, 1);
   assert(
@@ -117,9 +117,53 @@ test("one company key can compare, validate, and extract against a shared quota"
     "Content-Type": "application/pdf",
   });
   assert.equal(extracted.status, 200);
-  assert.equal(extracted.headers.get("X-RateLimit-Remaining"), "0");
+  assert.equal(extracted.headers.get("X-RateLimit-Remaining"), "2");
   await extracted.json();
-  assert.equal((await request("/v1/validate", validateForm)).status, 429);
+
+  const convertForm = new FormData();
+  convertForm.set("file", file("supplier.csv", "SKU,Price\n0017,24.00"));
+  convertForm.set("format", "json");
+  const converted = await request("/v1/convert", convertForm);
+  assert.equal(converted.status, 200);
+  assert.match(converted.headers.get("Content-Type"), /^application\/json/);
+  assert.match(
+    converted.headers.get("Content-Disposition"),
+    /supplier-converted\.json/,
+  );
+  assert.equal(converted.headers.get("X-RateLimit-Remaining"), "1");
+  assert.deepEqual(await converted.json(), [{ SKU: "0017", Price: "24.00" }]);
+
+  const cleanForm = new FormData();
+  cleanForm.set(
+    "file",
+    file(
+      "supplier.csv",
+      'SKU,Name\n0017," Widget "\n0017,Widget\n,\n0042,Gadget',
+    ),
+  );
+  cleanForm.set(
+    "steps",
+    JSON.stringify([
+      { op: "trim", columns: ["Name"] },
+      { op: "remove_empty" },
+      { op: "dedupe", columns: ["SKU"] },
+    ]),
+  );
+  const cleaned = await request("/v1/clean", cleanForm);
+  const cleanedPayload = await cleaned.json();
+  assert.equal(cleaned.status, 200, JSON.stringify(cleanedPayload));
+  assert.equal(cleaned.headers.get("X-RateLimit-Remaining"), "0");
+  assert.equal(cleanedPayload.summary.removedRows, 2);
+  assert.deepEqual(cleanedPayload.table, {
+    columns: ["SKU", "Name"],
+    rows: [
+      ["0017", "Widget"],
+      ["0042", "Gadget"],
+    ],
+  });
+  const blocked = await request("/v1/convert", convertForm);
+  assert.equal(blocked.status, 429);
+  assert.equal((await blocked.json()).error.code, "DAILY_LIMIT_REACHED");
 
   const newInstanceUsage = await openD1Usage(d1, fakeD1);
   assert.equal(
@@ -129,7 +173,7 @@ test("one company key can compare, validate, and extract against a shared quota"
   assert(
     calls.every(
       (params) =>
-        !params.length || JSON.stringify(params) === '["test_client","3"]',
+        !params.length || JSON.stringify(params) === '["test_client","5"]',
     ),
   );
 });

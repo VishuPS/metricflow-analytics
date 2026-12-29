@@ -66,6 +66,8 @@ const actions = new Map([
   ["/v1/extract", "extract"],
   ["/v1/compare", "compare"],
   ["/v1/validate", "validate"],
+  ["/v1/convert", "convert"],
+  ["/v1/clean", "clean"],
 ]);
 
 function tooLarge(action) {
@@ -251,7 +253,11 @@ export function createExtractServer({ clients, usage }) {
         admitted = true;
         let quota;
         try {
-          quota = await usage.take(client, request.headers.authorization, controller.signal);
+          quota = await usage.take(
+            client,
+            request.headers.authorization,
+            controller.signal,
+          );
         } catch {
           response.setHeader("Retry-After", "10");
           throw new ApiError(
@@ -275,13 +281,26 @@ export function createExtractServer({ clients, usage }) {
           );
         }
 
-        const { status, ...result } = await processUpload(
+        const { status, download, ...result } = await processUpload(
           await readUpload(request, action),
           action,
           contentType,
           options,
           controller.signal,
         );
+        if (download && !response.destroyed) {
+          const filename = download.filename.replace(/[^A-Za-z0-9._-]/g, "_");
+          const encoded = encodeURIComponent(
+            download.filename.toWellFormed(),
+          ).replace(/['()*]/g, (char) => "%" + char.charCodeAt(0).toString(16));
+          response.writeHead(200, {
+            "Content-Type": download.mime,
+            "Content-Length": download.bytes.byteLength,
+            "Content-Disposition": `attachment; filename="${filename}"; filename*=UTF-8''${encoded}`,
+          });
+          response.end(download.bytes);
+          return;
+        }
         reply(status ?? (result.error ? 422 : 200), result);
       } catch (error) {
         if (controller.signal.aborted) return;

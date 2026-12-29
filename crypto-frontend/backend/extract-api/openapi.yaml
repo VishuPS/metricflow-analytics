@@ -2,8 +2,9 @@ openapi: 3.0.3
 info:
   title: Metrillix API
   version: 1.0.0
-  description: Extract PDF tables, compare spreadsheets, and validate datasets.
+  description: Extract PDF tables, compare, validate, convert, and clean datasets.
 servers:
+  - url: https://metrillix-api.onrender.com
   - url: http://127.0.0.1:8789
 paths:
   /healthz:
@@ -12,6 +13,82 @@ paths:
       responses:
         "200":
           description: The process is responding.
+  /v1/convert:
+    post:
+      operationId: convertDataset
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        description: Upload a CSV, TSV, JSON or XLSX file. The total request limit is 15 MiB.
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, format]
+              properties:
+                file: { type: string, format: binary }
+                format: { type: string, enum: [csv, tsv, json, xlsx] }
+                sheet:
+                  {
+                    type: integer,
+                    minimum: 1,
+                    description: One-based worksheet number for XLSX.,
+                  }
+      responses:
+        "200":
+          description: The converted file, up to 4 MiB.
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+            X-RateLimit-Remaining:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { type: array, items: { type: object } }
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+            text/csv:
+              schema: { type: string }
+            text/tab-separated-values:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/ApiError" }
+        "429": { $ref: "#/components/responses/QuotaExceeded" }
+        default: { $ref: "#/components/responses/ApiError" }
+  /v1/clean:
+    post:
+      operationId: cleanDataset
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        description: Upload a CSV, TSV, JSON or XLSX file and select the cleanup steps.
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, steps]
+              properties:
+                file: { type: string, format: binary }
+                steps:
+                  type: string
+                  description: JSON array of ordered steps. Use trim, remove_empty, or dedupe.
+                  example: '[{"op":"trim","columns":["Name"]},{"op":"remove_empty"},{"op":"dedupe","columns":["SKU"]}]'
+                sheet:
+                  {
+                    type: integer,
+                    minimum: 1,
+                    description: One-based worksheet number for XLSX.,
+                  }
+      responses:
+        "200":
+          description: Cleaned table and a summary of the applied steps.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CleanResult" }
+        "401": { $ref: "#/components/responses/ApiError" }
+        "429": { $ref: "#/components/responses/QuotaExceeded" }
+        default: { $ref: "#/components/responses/ApiError" }
   /v1/compare:
     post:
       operationId: compareDatasets
@@ -204,6 +281,38 @@ components:
       type: http
       scheme: bearer
   schemas:
+    CleanResult:
+      type: object
+      required: [requestId, summary, table, warnings]
+      properties:
+        requestId: { type: string, format: uuid }
+        summary:
+          type: object
+          required: [inputRows, outputRows, removedRows, steps]
+          properties:
+            inputRows: { type: integer }
+            outputRows: { type: integer }
+            removedRows: { type: integer }
+            steps:
+              type: array
+              items:
+                type: object
+                properties:
+                  step: { type: integer }
+                  operation: { type: string }
+                  rows: { type: integer }
+                  columns: { type: integer }
+        table:
+          type: object
+          required: [columns, rows]
+          properties:
+            columns: { type: array, items: { type: string } }
+            rows:
+              type: array
+              items:
+                type: array
+                items: { description: A text, number, boolean or null cell. }
+        warnings: { type: array, items: { type: string } }
     Comparison:
       type: object
       required: [requestId, summary, schema, differences, warnings]
