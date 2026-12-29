@@ -1,6 +1,6 @@
 import Papa from "papaparse";
 import { LIMITS } from "../migrate/types";
-import { safeCell } from "../migrate/exporters";
+import { safeCell } from "../migrate/exporters/safe-cell";
 import { parseExactJSON } from "./json";
 import { readExcel, writeExcel } from "./xlsx";
 import { displayCell } from "./types";
